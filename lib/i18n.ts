@@ -99,6 +99,10 @@ const messages: Record<string, { zh: string; en: string }> = {
   "reference.detail.source": { zh: "来源", en: "Source" },
   "reference.detail.sourceUnknown": { zh: "外部来源", en: "External source" },
   "reference.detail.rights": { zh: "版权归原作者", en: "Copyright belongs to the original author" },
+  "reference.detail.copyrightOwn": {
+    zh: "© {year} 滕君 版权所有。未经许可，不得转载或商用。",
+    en: "© {year} Teng Jun. All rights reserved. No reproduction or commercial use without permission.",
+  },
   "reference.detail.original": { zh: "原文", en: "Source" },
   "reference.detail.pdfNote": {
     zh: "PDF 会在浏览器中打开，可用浏览器自带的下载按钮另存。版权见下方说明。",
