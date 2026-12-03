@@ -100,8 +100,8 @@ const messages: Record<string, { zh: string; en: string }> = {
   "reference.detail.sourceUnknown": { zh: "外部来源", en: "External source" },
   "reference.detail.rights": { zh: "版权归原作者", en: "Copyright belongs to the original author" },
   "reference.detail.copyrightOwn": {
-    zh: "© {year} 滕君 版权所有。未经许可，不得转载、摘编或用于商业用途。",
-    en: "© {year} Teng Jun. All rights reserved. No reproduction, excerpting or commercial use without permission.",
+    zh: "© {year} 滕君 版权所有。未经许可，不得转载或商用。",
+    en: "© {year} Teng Jun. All rights reserved. No reproduction or commercial use without permission.",
   },
   "reference.detail.original": { zh: "原文", en: "Source" },
   "reference.detail.pdfNote": {

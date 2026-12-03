@@ -606,7 +606,16 @@ html[data-pet-chat="thinking"] .dr-pet-panel-glow > span {
   font-size: 12px;
   line-height: 1.6;
   text-align: center;
+  text-wrap: balance;
   color: var(--ap-tertiary);
+}
+
+/* 简介页宽屏时正文面板右移了目录栏的宽度（180px + 48px 间距），版权行跟着面板居中；
+   其余三个分页内容全宽居中，版权行保持整列居中 */
+@media (min-width: 1024px) {
+  .ap-page:has(#company-panel-intro:not([hidden])) .ap-footer {
+    padding-left: calc(24px + 228px);
+  }
 }
 
 .ap-intro-grid {
