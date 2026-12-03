@@ -595,7 +595,18 @@ html[data-pet-chat="thinking"] .dr-pet-panel-glow > span {
 .ap-content {
   max-width: 1120px;
   margin: 0 auto;
-  padding: 40px 24px 96px;
+  padding: 40px 24px 56px;
+}
+
+/* 资料页底部版权行：与眉题同级的 12px 三级灰，居中，不加分隔线 */
+.ap-footer {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 0 24px 48px;
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: center;
+  color: var(--ap-tertiary);
 }
 
 .ap-intro-grid {
@@ -1569,7 +1580,11 @@ html[data-pet-chat="thinking"] .dr-pet-panel-glow > span {
     padding: 8px 20px;
   }
   .ap-content {
-    padding: 28px 16px 72px;
+    padding: 28px 16px 40px;
+  }
+  /* 右下角数字人固定占约 104px：底部留足，滚到页尾时版权行落在它上方 */
+  .ap-footer {
+    padding: 0 16px 112px;
   }
   .ap-segment {
     padding: 7px 4px;

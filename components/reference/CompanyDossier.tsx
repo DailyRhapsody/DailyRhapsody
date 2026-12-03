@@ -1,10 +1,15 @@
-import type { Lang } from "@/lib/i18n";
+import { t, type Lang } from "@/lib/i18n";
 import { CompanyAnalysis } from "@/components/reference/CompanyAnalysis";
 import { CompanySkills } from "@/components/reference/CompanySkills";
 import { CompanyAuthorSword } from "@/components/reference/CompanyAuthorSword";
 import { CompanyPhilosophySword } from "@/components/reference/CompanyPhilosophySword";
 import { CompanyTabs } from "@/components/reference/CompanyTabs";
 import { CopyGuard } from "@/components/CopyGuard";
+
+/** 版权年份按站点口径的 Asia/Shanghai 取当年，跨年当晚不差一年 */
+function copyrightYear(): string {
+  return new Intl.DateTimeFormat("en", { year: "numeric", timeZone: "Asia/Shanghai" }).format(new Date());
+}
 
 /**
  * 公司详情：Apple 式资料页。
@@ -58,6 +63,10 @@ export function CompanyDossier({
         master={<CompanySkills itemId={itemId} />}
         author={<CompanyAuthorSword itemId={itemId} />}
       />
+
+      <footer className="ap-footer">
+        {t(lang, "reference.detail.copyrightOwn", { year: copyrightYear() })}
+      </footer>
     </div>
   );
 }
