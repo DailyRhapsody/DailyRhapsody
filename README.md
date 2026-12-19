@@ -618,6 +618,8 @@ Notion 托管的图片与视频地址约一小时过期，缓存里只存站内�
 
 管理员会话用 HMAC 签名，校验签名与过期时间，不只看载荷。后台写接口另做同源校验，避免跨站提交。
 
+门闸难度策略（`lib/gate-policy.ts`、`lib/gate-policy-store.ts`，说明见 `docs/gate-policy.md`）把 PoW 难度从固定 4 改成可按 IP 网段桶选择的 4 或 5 两档：默认 `shadow` 模式只记录「策略会推荐什么」（`waitUntil` 写影子 hash，不改响应）；`GATE_POLICY_MODE=adaptive` 才会按 nonce 绑定难度并更新 Thompson 采样后验。所有策略异常回落基线 4，Redis 不可用不影响握手。
+
 ### 4.6 智能层
 
 智能层包含画像、检索、对话 Agent、文章分析与公司分析。客户端只拿纯数据目录，服务端实现与提示词分开，避免把 Redis、`node:crypto` 与服务端依赖带进浏览器产物。
