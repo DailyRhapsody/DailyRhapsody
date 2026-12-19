@@ -1,14 +1,18 @@
 import { NextResponse } from "next/server";
+import { waitUntil } from "@vercel/functions";
 import { markNonceUsed, recordViolation } from "@/lib/honeypot";
 import {
   checkPow,
   GATE_TTL_MS,
+  gateBucketForIp,
   mintGateValue,
   POW_DIFFICULTY,
   SCRAPE_GATE_COOKIE,
   SCRAPE_SEED_COOKIE,
+  verifyGateValue,
   verifySeedValue,
 } from "@/lib/scrape-gate";
+import { getGatePolicyMode, logShadowGateDecision } from "@/lib/gate-policy-store";
 import {
   checkOriginOrReferer,
   guardApiRequest,
@@ -16,6 +20,20 @@ import {
   withAntiScrapeHeaders,
 } from "@/lib/request-guard";
 import { getClientIpFromRequest } from "@/lib/client-ip";
+
+function readCookie(req: Request, name: string): string | undefined {
+  const header = req.headers.get("cookie") ?? "";
+  const raw = header
+    .split(/;\s*/)
+    .map((kv) => kv.split("="))
+    .find(([k]) => k === name)?.[1];
+  if (!raw) return undefined;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
 
 /**
  * 客户端用 fetch 二次握手换取 dr_gate cookie。
@@ -76,12 +94,7 @@ export async function POST(req: Request) {
   }
 
   // 必须先持有有效 seed cookie（即必须先访问过页面）
-  const cookieHeader = req.headers.get("cookie") ?? "";
-  const seedRaw = cookieHeader
-    .split(/;\s*/)
-    .map((kv) => kv.split("="))
-    .find(([k]) => k === SCRAPE_SEED_COOKIE)?.[1];
-  const seed = seedRaw ? decodeURIComponent(seedRaw) : undefined;
+  const seed = readCookie(req, SCRAPE_SEED_COOKIE);
   // 关键：seed 已 HMAC 绑定 client IP bucket。换 IP / 跨代理池复用都会被拒绝。
   const seedInfo = verifySeedValue(seed, clientIp);
   if (!seedInfo) {
@@ -141,9 +154,38 @@ export async function POST(req: Request) {
   return res;
 }
 
-/** GET 用于客户端查询当前 PoW 难度（也可硬编码到 client）。 */
-export async function GET() {
+/**
+ * GET 用于客户端查询当前 PoW 难度。
+ * 难度固定返回基线 4，本接口不改变任何门闸行为。
+ * `GATE_POLICY_MODE=shadow`（默认）只做影子观测：带有效 dr_seed 的请求在响应之后
+ * 异步写一条候选推荐记录（同桶每日去重），任何失败都不影响响应；`off` 时完全不运行。
+ */
+export async function GET(req: Request) {
+  try {
+    if (getGatePolicyMode() !== "off") {
+      const clientIp = getClientIpFromRequest(req);
+      const seed = verifySeedValue(readCookie(req, SCRAPE_SEED_COOKIE), clientIp);
+      if (seed) {
+        const bucket = gateBucketForIp(clientIp);
+        const day = new Date().toISOString().slice(0, 10);
+        const memoKey = `${day}:${bucket}`;
+        // 进程内先挡一层：同一桶当日已触发过的请求不再重复访问 Redis。
+        // 新建实例或过期后最多再写一次，Redis 侧的 SET NX 仍然保证跨实例只记一条。
+        if (!recentShadowSeen.has(memoKey)) {
+          if (recentShadowSeen.size > 5000) recentShadowSeen.clear();
+          recentShadowSeen.add(memoKey);
+          const hasGate = verifyGateValue(readCookie(req, SCRAPE_GATE_COOKIE));
+          // 影子观测：不等 Redis，日志在响应之后跑，失败也不影响响应
+          waitUntil(logShadowGateDecision({ clientIp, hasGate, bucket }));
+        }
+      }
+    }
+  } catch {
+    // 观测层任何异常都吞掉，仍然返回基线难度
+  }
   return withAntiScrapeHeaders(
     NextResponse.json({ difficulty: POW_DIFFICULTY })
   );
 }
+
+const recentShadowSeen = new Set<string>();

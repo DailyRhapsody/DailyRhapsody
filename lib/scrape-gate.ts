@@ -92,6 +92,14 @@ function ipBucket(clientIp: string | null | undefined): string {
   return createHmac("sha256", gateSecret()).update(`ip:${subnet}`).digest("hex").slice(0, 16);
 }
 
+/**
+ * 对外暴露的网段桶标识（与 dr_seed 绑定的桶同一算法）。
+ * 只用于策略层的 Redis 键，不含可逆 IP 信息；AUTH_SECRET 缺失时会抛错，调用方自行兜底。
+ */
+export function gateBucketForIp(clientIp: string): string {
+  return ipBucket(clientIp);
+}
+
 /** 3 段 token：用于 dr_gate（不绑 IP，允许真人换 WiFi）。 */
 function mintGateToken(ttlMs: number): string {
   const exp = Date.now() + ttlMs;
