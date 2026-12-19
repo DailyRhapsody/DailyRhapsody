@@ -3,122 +3,33 @@ import { registerHooks } from 'node:module';
 import { test } from 'node:test';
 
 /**
- * 门闸难度策略（lib/gate-policy.ts）：
- *  - 难度只在 4..5 之间，不降到基线以下；
- *  - 有效 gate / 冷却期 / 违规桶三类护栏；
- *  - Thompson 采样在「4 档反复失败后」应转向 5 档。
+ * 门闸影子观测（lib/gate-policy.ts + lib/gate-policy-store.ts）：
+ *  - 模式只认 off / shadow，未知值回落 shadow；
+ *  - 候选规则：有效 gate 不升档、违规 ≥2 推荐 5、其余 4；
+ *  - 影子记录按 (UTC 日, 桶) 去重，只写一次；任何 Redis 故障都静默。
  */
 
-const policy = await import('../lib/gate-policy.ts');
-
-/** 确定性 32-bit PRNG（mulberry32），让采样测试可复现 */
-function seeded(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-test('模式解析：空值/未知回落 shadow，显式值原样返回', () => {
+test('模式解析：只有 off 是 off，其余（空/未知/shadow/adaptive）都是 shadow', async () => {
+  const policy = await import('../lib/gate-policy.ts');
   assert.equal(policy.parseGatePolicyMode(undefined), 'shadow');
   assert.equal(policy.parseGatePolicyMode(''), 'shadow');
   assert.equal(policy.parseGatePolicyMode('garbage'), 'shadow');
-  assert.equal(policy.parseGatePolicyMode('OFF'), 'off');
-  assert.equal(policy.parseGatePolicyMode(' adaptive '), 'adaptive');
+  assert.equal(policy.parseGatePolicyMode('adaptive'), 'shadow');
+  assert.equal(policy.parseGatePolicyMode(' OFF '), 'off');
+  assert.equal(policy.parseGatePolicyMode('shadow'), 'shadow');
 });
 
-test('臂状态解析：坏 JSON / 缺字段 / 非法数值回落先验', () => {
-  const base = policy.emptyGateArmState();
-  assert.deepEqual(policy.parseGateArmState('not json'), base);
-  assert.deepEqual(policy.parseGateArmState(null), base);
-  const parsed = policy.parseGateArmState('{"arms":{"4":[10,2],"5":["x",1]},"raisedAt":123}');
-  assert.deepEqual(parsed.arms['4'], [10, 2]);
-  assert.deepEqual(parsed.arms['5'], policy.GATE_ARM_PRIOR['5']);
-  assert.equal(parsed.raisedAt, 123);
+test('候选推荐：gate 优先、违规 ≥2 升档、其余基线、NaN 归零', async () => {
+  const { recommendShadowDifficulty, GATE_VIOLATION_ESCALATE } = await import('../lib/gate-policy.ts');
+  assert.equal(GATE_VIOLATION_ESCALATE, 2);
+  assert.deepEqual(recommendShadowDifficulty({ hasGate: true, violations: 9 }), { difficulty: 4, reason: 'gate' });
+  assert.deepEqual(recommendShadowDifficulty({ hasGate: false, violations: 0 }), { difficulty: 4, reason: 'baseline' });
+  assert.deepEqual(recommendShadowDifficulty({ hasGate: false, violations: 1 }), { difficulty: 4, reason: 'baseline' });
+  assert.deepEqual(recommendShadowDifficulty({ hasGate: false, violations: 2 }), { difficulty: 5, reason: 'violations' });
+  assert.deepEqual(recommendShadowDifficulty({ hasGate: false, violations: Number.NaN }), { difficulty: 4, reason: 'baseline' });
 });
 
-test('护栏：有效 gate 不升档；违规 ≥2 直接 5；冷却期内不因 bandit 升档', () => {
-  const rng = seeded(1);
-  const state = policy.emptyGateArmState();
-  // 即便 5 档后验被推到极高，带有效 gate 的请求仍停 4
-  state.arms['5'] = [100, 1];
-  assert.deepEqual(
-    policy.recommendGateDifficulty({ hasGate: true, botUa: false, violations: 5 }, state, 1_000_000, rng),
-    { difficulty: 4, reason: 'gate' }
-  );
-  assert.deepEqual(
-    policy.recommendGateDifficulty({ hasGate: false, botUa: true, violations: 2 }, state, 1_000_000, rng),
-    { difficulty: 5, reason: 'violations' }
-  );
-  // 冷却期：假设 4 档已彻底失败、5 档完美，且刚升档 10 分钟
-  const failing = { arms: { '4': [0.1, 50], '5': [50, 0.1] }, raisedAt: 900_000 };
-  for (let i = 0; i < 50; i++) {
-    const d = policy.recommendGateDifficulty({ hasGate: false, botUa: false, violations: 0 }, failing, 1_000_000, rng);
-    assert.equal(d.difficulty, 4);
-    assert.equal(d.reason, 'cooldown');
-  }
-  // 冷却结束后恢复 bandit 选择 5
-  const after = policy.recommendGateDifficulty({ hasGate: false, botUa: false, violations: 0 }, failing, 900_000 + policy.GATE_UPGRADE_COOLDOWN_MS + 1, rng);
-  assert.equal(after.difficulty, 5);
-});
-
-test('Thompson 采样：先验偏向基线；4 档反复失败后转向 5 档', () => {
-  const rng = seeded(7);
-  const fresh = policy.emptyGateArmState();
-  let picks4 = 0;
-  for (let i = 0; i < 400; i++) {
-    if (policy.recommendGateDifficulty({ hasGate: false, botUa: false, violations: 0 }, fresh, Date.now(), rng).difficulty === 4) picks4++;
-  }
-  assert.ok(picks4 > 300, `fresh state should mostly pick 4, got ${picks4}/400`);
-
-  // 模拟该桶在 4 档连续失败（PoW 失败 → success=false），5 档成功后验上升
-  let s = policy.emptyGateArmState();
-  for (let i = 0; i < 12; i++) s = policy.applyGateOutcome(s, 4, false, 1000 * i);
-  for (let i = 0; i < 12; i++) s = policy.applyGateOutcome(s, 5, true, 1000 * (i + 20));
-  // 清掉冷却，单看 bandit 倾向
-  s = { ...s, raisedAt: 0 };
-  let picks5 = 0;
-  for (let i = 0; i < 400; i++) {
-    if (policy.recommendGateDifficulty({ hasGate: false, botUa: false, violations: 0 }, s, 10_000_000, rng).difficulty === 5) picks5++;
-  }
-  assert.ok(picks5 > 300, `after failures on 4, should mostly pick 5, got ${picks5}/400`);
-});
-
-test('结果更新：只改对应臂，奖励 = 成功 ? 1-成本 : 0；选到 5 记 raisedAt', () => {
-  let s = policy.emptyGateArmState();
-  const [a4, b4] = s.arms['4'];
-  s = policy.applyGateOutcome(s, 4, true, 5000);
-  assert.deepEqual(s.arms['4'], [a4 + 1, b4]);
-  assert.equal(s.raisedAt, 0);
-
-  s = policy.applyGateOutcome(s, 5, false, 6000);
-  assert.deepEqual(s.arms['5'], [1, 2]); // 失败：alpha 不变，beta +1
-  assert.equal(s.raisedAt, 6000);
-
-  s = policy.applyGateOutcome(s, 5, true, 7000);
-  assert.ok(Math.abs(s.arms['5'][0] - (1 + 1 - policy.GATE_ARM_COST[5])) < 1e-9);
-  assert.equal(s.raisedAt, 7000);
-  // 难度越界按 5 归档
-  const s2 = policy.applyGateOutcome(s, 9, false, 8000);
-  assert.equal(s2.raisedAt, 8000);
-});
-
-test('成本常数：d=4 与 d=5 的期望哈希量相差 16 倍', () => {
-  assert.equal(policy.expectedHashesForDifficulty(4), 65536);
-  assert.equal(policy.expectedHashesForDifficulty(5), 1048576);
-  assert.equal(policy.GATE_MIN_DIFFICULTY, 4);
-  assert.equal(policy.GATE_MAX_DIFFICULTY, 5);
-});
-
-/**
- * 存储适配（lib/gate-policy-store.ts）：用内存 Redis mock，覆盖影子写入、
- * 失败静默、自适应 nonce 绑定、臂更新与汇总。
- */
-test('store：影子日志、自适应 nonce 绑定、臂更新与汇总（仅离线）', async t => {
+test('store：影子写入、每日每桶去重、汇总、off 不写、故障静默（仅离线）', async t => {
   const hooks = registerHooks({
     resolve(s, c, n) {
       if (s.startsWith('@/')) return n(new URL(`../${s.slice(2)}.ts`, import.meta.url).href, c);
@@ -128,89 +39,102 @@ test('store：影子日志、自适应 nonce 绑定、臂更新与汇总（仅�
       return n(s, c);
     },
   });
-  const env = { UPSTASH_REDIS_REST_URL: 'https://redis.test.invalid', UPSTASH_REDIS_REST_TOKEN: 'test-token', GATE_POLICY_MODE: 'shadow' };
+  const env = { UPSTASH_REDIS_REST_URL: 'https://redis.test.invalid', UPSTASH_REDIS_REST_TOKEN: 'test-token', GATE_POLICY_MODE: '' };
   const previous = Object.fromEntries(Object.keys(env).map(k => [k, process.env[k]]));
   Object.assign(process.env, env);
   t.after(() => { hooks.deregister(); for (const [k, v] of Object.entries(previous)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
 
   const kv = new Map();
   const ttls = [];
+  const calls = [];
   let failRedis = false;
   const dead = async () => { throw new Error('down'); };
   t.mock.module('@upstash/redis', { namedExports: { Redis: class {
-    async get(k) { if (failRedis) await dead(); return structuredClone(kv.get(k) ?? null); }
-    async set(k, v, opts) { if (failRedis) await dead(); kv.set(k, structuredClone(v)); if (opts?.ex) ttls.push([k, opts.ex]); return 'OK'; }
+    async get(k) { if (failRedis) await dead(); calls.push(['get', k]); return structuredClone(kv.get(k) ?? null); }
+    async set(k, v, opts = {}) {
+      if (failRedis) await dead();
+      calls.push(['set', k, opts?.nx ? 'nx' : '']);
+      if (opts.nx && kv.has(k)) return null;
+      kv.set(k, structuredClone(v));
+      if (opts.ex) ttls.push([k, opts.ex]);
+      return 'OK';
+    }
     async hset(k, obj) {
       if (failRedis) await dead();
       const cur = kv.get(k) instanceof Map ? kv.get(k) : new Map();
-      for (const [f, v] of Object.entries(obj)) cur.set(f, v);
+      let added = 0;
+      for (const [f, v] of Object.entries(obj)) { if (!cur.has(f)) added++; cur.set(f, v); }
       kv.set(k, cur);
-      return Object.keys(obj).length;
+      return added;
     }
     async hgetall(k) {
       if (failRedis) await dead();
       const cur = kv.get(k);
       if (!(cur instanceof Map)) return {};
-      return Object.fromEntries([...cur.entries()].map(([f, v]) => [f, structuredClone(v)]));
+      return Object.fromEntries([...cur.entries()].map(([f, v]) => [f, clone(v)]));
     }
     async expire(k, s) { if (failRedis) await dead(); ttls.push([k, s]); return 1; }
   } } });
 
   const store = await import('../lib/gate-policy-store.ts');
-  assert.equal(store.getGatePolicyMode(), 'shadow');
+  assert.equal(store.getGatePolicyMode(), 'shadow'); // 空值默认 shadow
   assert.equal(store.gatePolicyRedisConfigured(), true);
 
-  // 违规计数读取：无键 → 0；有键 → 数字
   assert.equal(await store.readViolationCount('203.0.113.9'), 0);
   kv.set('dr:viol:203.0.113.9', '3');
   assert.equal(await store.readViolationCount('203.0.113.9'), 3);
+  assert.equal(await store.readViolationCount(''), 0);
+  assert.equal(await store.readViolationCount('unknown'), 0);
 
-  // 影子模式：写当日 hash，记录推荐；不改任何别的东西
-  await store.logShadowGateDecision({ clientIp: '203.0.113.9', hasGate: false, botUa: false, bucket: 'b1' });
+  // 第一次写：violations=3 → 推荐 5，写 hash 与 TTL
+  await store.logShadowGateDecision({ clientIp: '203.0.113.9', hasGate: false, bucket: 'b1' });
   const day = store.shadowDayKey();
-  const raw = await kv.get(`dr:gatepolicy:shadow:${day}`);
-  assert.ok(raw instanceof Map && raw.has('b1'));
-  const rec = JSON.parse(raw.get('b1'));
-  assert.equal(rec.v, 1);
-  assert.equal(rec.f.violations, 3);
-  assert.ok(rec.rec === 4 || rec.rec === 5);
-  assert.ok(ttls.some(([k, s]) => k === `dr:gatepolicy:shadow:${day}` && s === 14 * 24 * 3600));
+  const hashKey = `dr:gatepolicy:shadow:${day}`;
+  const hash = kv.get(hashKey);
+  assert.ok(hash instanceof Map && hash.has('b1'));
+  const rec = JSON.parse(hash.get('b1'));
+  assert.deepEqual(rec, { v: 1, rec: 5, reason: 'violations', f: { hasGate: false, violations: 3 }, ts: rec.ts });
+  assert.ok(ttls.some(([k, s]) => k === hashKey && s === 14 * 24 * 3600));
+  const seenKey = `dr:gatepolicy:seen:${day}:b1`;
+  assert.equal(kv.get(seenKey), '1');
+  assert.ok(ttls.some(([k, s]) => k === seenKey && s === 24 * 3600));
+
+  // 同日同桶第二次：SET NX 失败直接返回，不读 viol、不再 hset
+  const before = JSON.stringify([...hash.entries()]);
+  calls.length = 0;
+  await store.logShadowGateDecision({ clientIp: '203.0.113.9', hasGate: false, bucket: 'b1' });
+  assert.equal(calls.filter(c => c[0] === 'get' || c[0] === 'hset').length, 0);
+  assert.equal(JSON.stringify([...(kv.get(hashKey)?.entries() ?? [])]), before);
+
+  // 另一桶 hasGate=true → 推荐 4；新字段加入时顺带把 hash TTL 刷新一次（每桶每日最多一次）
+  ttls.length = 0;
+  await store.logShadowGateDecision({ clientIp: '203.0.113.9', hasGate: true, bucket: 'b2' });
+  assert.equal(JSON.parse(kv.get(hashKey).get('b2')).rec, 4);
+  assert.equal(JSON.parse(kv.get(hashKey).get('b2')).reason, 'gate');
+  assert.equal(ttls.filter(([k]) => k === hashKey).length, 1);
 
   // 汇总
   const sum = await store.summarizeShadowDay(day);
-  assert.equal(sum.buckets, 1);
-  assert.equal(sum.recommendedHigher + sum.recommendedBaseline, 1);
-  assert.equal(sum.violationsPositive, 1);
+  assert.equal(sum.buckets, 2);
+  assert.equal(sum.recommendedHigher, 1);
+  assert.equal(sum.recommendedBaseline, 1);
+  assert.deepEqual(sum.reasons, { violations: 1, gate: 1 });
+  assert.equal(sum.violationsPositive, 2); // 两条记录都带同一 IP 的 violations=3 特征
 
   // off 模式不写
   process.env.GATE_POLICY_MODE = 'off';
-  const before = JSON.stringify([...(kv.get(`dr:gatepolicy:shadow:${day}`)?.entries() ?? [])]);
-  await store.logShadowGateDecision({ clientIp: '203.0.113.10', hasGate: false, botUa: false, bucket: 'b2' });
-  assert.equal(JSON.stringify([...(kv.get(`dr:gatepolicy:shadow:${day}`)?.entries() ?? [])]), before);
+  assert.equal(store.getGatePolicyMode(), 'off');
+  calls.length = 0;
+  await store.logShadowGateDecision({ clientIp: '203.0.113.10', hasGate: false, bucket: 'b3' });
+  assert.equal(calls.length, 0);
+  assert.equal(kv.get(hashKey).has('b3'), false);
+  process.env.GATE_POLICY_MODE = '';
 
-  // 自适应模式：nonce 绑定 + 读取 + 臂更新
-  process.env.GATE_POLICY_MODE = 'adaptive';
-  kv.set('dr:viol:203.0.113.11', 2); // 违规 ≥2 → 策略返回 5
-  const picked = await store.chooseAdaptiveDifficulty({ clientIp: '203.0.113.11', hasGate: false, botUa: true, bucket: 'b3', seedNonce: 'nonce-abc' });
-  assert.equal(picked, 5);
-  assert.equal(kv.get('dr:gatepolicy:nonce:nonce-abc'), '5');
-  assert.ok(ttls.some(([k, s]) => k === 'dr:gatepolicy:nonce:nonce-abc' && s === 300));
-  assert.equal(await store.readNonceDifficulty('nonce-abc'), 5);
-  assert.equal(await store.readNonceDifficulty('missing'), null);
-  kv.set('dr:gatepolicy:nonce:bad', '6');
-  assert.equal(await store.readNonceDifficulty('bad'), null);
-
-  await store.recordAdaptiveGateOutcome({ bucket: 'b3', difficulty: 5, success: true });
-  const arms = JSON.parse(kv.get('dr:gatepolicy:arms:b3'));
-  assert.ok(arms.arms['5'][0] > 1, 'success should raise alpha of arm 5');
-  assert.ok(arms.raisedAt > 0);
-
-  // 失败静默：Redis 抛错时各函数返回安全值
+  // 故障静默
   failRedis = true;
   assert.equal(await store.readViolationCount('203.0.113.9'), 0);
-  await store.logShadowGateDecision({ clientIp: '203.0.113.9', hasGate: false, botUa: false, bucket: 'b1' });
-  assert.equal(await store.chooseAdaptiveDifficulty({ clientIp: 'x', hasGate: false, botUa: false, bucket: 'b', seedNonce: 'n' }), null);
-  assert.equal(await store.readNonceDifficulty('nonce-abc'), null);
-  await store.recordAdaptiveGateOutcome({ bucket: 'b', difficulty: 5, success: true });
+  await store.logShadowGateDecision({ clientIp: '203.0.113.9', hasGate: false, bucket: 'b9' });
   assert.equal(await store.summarizeShadowDay(day), null);
 });
+
+function clone(v) { return v instanceof Map ? new Map(v) : structuredClone(v); }

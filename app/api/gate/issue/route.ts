@@ -12,14 +12,7 @@ import {
   verifyGateValue,
   verifySeedValue,
 } from "@/lib/scrape-gate";
-import {
-  chooseAdaptiveDifficulty,
-  getGatePolicyMode,
-  logShadowGateDecision,
-  readNonceDifficulty,
-  recordAdaptiveGateOutcome,
-} from "@/lib/gate-policy-store";
-import { GATE_MAX_DIFFICULTY, GATE_MIN_DIFFICULTY } from "@/lib/gate-policy";
+import { getGatePolicyMode, logShadowGateDecision } from "@/lib/gate-policy-store";
 import {
   checkOriginOrReferer,
   guardApiRequest,
@@ -54,7 +47,6 @@ function readCookie(req: Request, name: string): string | undefined {
  *  - Origin / Referer 必须同源（不再放行"两者皆无"）。
  *  - 必须持有有效 dr_seed cookie（在合法页面访问后由中间件签发，5 分钟有效）。
  *  - PoW 校验通过：sha256(seedNonce + ":" + counter) 前 N 位为 0。
- *    默认 N = POW_DIFFICULTY（4）；仅自适应模式会按 GET 绑定的难度（4 或 5）校验。
  *
  * 多次失败由速率限制 + honeypot 计入 IP 黑名单。
  */
@@ -111,23 +103,6 @@ export async function POST(req: Request) {
     );
   }
 
-  // 自适应难度（默认 shadow/off 不进入）：GET /api/gate/issue 已把该 nonce 的难度写入 Redis。
-  // 任何读取异常都回落基线 4，绝不因为策略层故障拒绝真人。
-  let expectedDifficulty: number = POW_DIFFICULTY;
-  let adaptiveBucket: string | null = null;
-  try {
-    if (getGatePolicyMode() === "adaptive") {
-      const bound = await readNonceDifficulty(seedInfo.nonce);
-      if (bound !== null) {
-        expectedDifficulty = bound;
-        adaptiveBucket = gateBucketForIp(clientIp);
-      }
-    }
-  } catch {
-    expectedDifficulty = POW_DIFFICULTY;
-    adaptiveBucket = null;
-  }
-
   // 解析 PoW
   let body: { counter?: unknown };
   try {
@@ -138,18 +113,13 @@ export async function POST(req: Request) {
     );
   }
   const counter = typeof body.counter === "string" ? body.counter : "";
-  if (!checkPow(seedInfo.nonce, counter, expectedDifficulty)) {
+  if (!checkPow(seedInfo.nonce, counter)) {
     // 不再 blockIp：网络抖动、页面长时间挂起后重试等真实场景可能导致 PoW 失败，
     // 一次失败就封 24h 过于激进。改为 recordViolation 计数，到阈值再封。
-    if (adaptiveBucket !== null) {
-      waitUntil(
-        recordAdaptiveGateOutcome({ bucket: adaptiveBucket, difficulty: expectedDifficulty, success: false })
-      );
-    }
     await recordViolation(clientIp, `gate/issue bad PoW`, req.headers);
     return withAntiScrapeHeaders(
       NextResponse.json(
-        { error: "校验失败", difficulty: expectedDifficulty },
+        { error: "校验失败", difficulty: POW_DIFFICULTY },
         { status: 400 }
       )
     );
@@ -165,12 +135,6 @@ export async function POST(req: Request) {
     await recordViolation(clientIp, "gate/issue replay nonce", req.headers);
     return withAntiScrapeHeaders(
       NextResponse.json({ error: "请刷新页面重试" }, { status: 403 })
-    );
-  }
-
-  if (adaptiveBucket !== null) {
-    waitUntil(
-      recordAdaptiveGateOutcome({ bucket: adaptiveBucket, difficulty: expectedDifficulty, success: true })
     );
   }
 
@@ -192,44 +156,37 @@ export async function POST(req: Request) {
 
 /**
  * GET 用于客户端查询当前 PoW 难度。
- * 默认返回基线 4。`GATE_POLICY_MODE=shadow`（默认）只在响应之后写一条影子日志，
- * 返回值不变；`adaptive` 才会按策略为当前 IP 桶（及 seed nonce）选 4 或 5。
+ * 难度固定返回基线 4，本接口不改变任何门闸行为。
+ * `GATE_POLICY_MODE=shadow`（默认）只做影子观测：带有效 dr_seed 的请求在响应之后
+ * 异步写一条候选推荐记录（同桶每日去重），任何失败都不影响响应；`off` 时完全不运行。
  */
 export async function GET(req: Request) {
-  let difficulty: number = POW_DIFFICULTY;
   try {
-    const mode = getGatePolicyMode();
-    if (mode !== "off") {
+    if (getGatePolicyMode() !== "off") {
+      const limited = await guardApiRequest(req, {
+        scope: "gate:issue:get",
+        limit: 60,
+        windowMs: 60_000,
+        blockSuspicious: false,
+        checkOrigin: false,
+        checkSecFetch: false,
+        recordRateLimitViolation: false,
+      });
+      if (limited) return limited;
+
       const clientIp = getClientIpFromRequest(req);
-      const botUa = isLikelyBotUserAgent(req.headers.get("user-agent"));
-      const hasGate = verifyGateValue(readCookie(req, SCRAPE_GATE_COOKIE));
-      const bucket = gateBucketForIp(clientIp);
-      if (mode === "shadow") {
-        // 影子模式：不等 Redis，日志在响应之后跑，失败也不影响响应
-        waitUntil(logShadowGateDecision({ clientIp, hasGate, botUa, bucket }));
-      } else if (mode === "adaptive") {
-        const seed = verifySeedValue(readCookie(req, SCRAPE_SEED_COOKIE), clientIp);
-        if (seed) {
-          const picked = await chooseAdaptiveDifficulty({
-            clientIp,
-            hasGate,
-            botUa,
-            bucket,
-            seedNonce: seed.nonce,
-          });
-          if (
-            picked !== null &&
-            picked >= GATE_MIN_DIFFICULTY &&
-            picked <= GATE_MAX_DIFFICULTY
-          ) {
-            difficulty = picked;
-          }
-        }
+      const seed = verifySeedValue(readCookie(req, SCRAPE_SEED_COOKIE), clientIp);
+      if (seed) {
+        const hasGate = verifyGateValue(readCookie(req, SCRAPE_GATE_COOKIE));
+        const bucket = gateBucketForIp(clientIp);
+        // 影子观测：不等 Redis，日志在响应之后跑，失败也不影响响应
+        waitUntil(logShadowGateDecision({ clientIp, hasGate, bucket }));
       }
     }
   } catch {
-    // 策略层任何异常都回落基线，门闸不受影响
-    difficulty = POW_DIFFICULTY;
+    // 观测层任何异常都吞掉，仍然返回基线难度
   }
-  return withAntiScrapeHeaders(NextResponse.json({ difficulty }));
+  return withAntiScrapeHeaders(
+    NextResponse.json({ difficulty: POW_DIFFICULTY })
+  );
 }
