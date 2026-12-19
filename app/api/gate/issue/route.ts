@@ -163,24 +163,21 @@ export async function POST(req: Request) {
 export async function GET(req: Request) {
   try {
     if (getGatePolicyMode() !== "off") {
-      const limited = await guardApiRequest(req, {
-        scope: "gate:issue:get",
-        limit: 60,
-        windowMs: 60_000,
-        blockSuspicious: false,
-        checkOrigin: false,
-        checkSecFetch: false,
-        recordRateLimitViolation: false,
-      });
-      if (limited) return limited;
-
       const clientIp = getClientIpFromRequest(req);
       const seed = verifySeedValue(readCookie(req, SCRAPE_SEED_COOKIE), clientIp);
       if (seed) {
-        const hasGate = verifyGateValue(readCookie(req, SCRAPE_GATE_COOKIE));
         const bucket = gateBucketForIp(clientIp);
-        // 影子观测：不等 Redis，日志在响应之后跑，失败也不影响响应
-        waitUntil(logShadowGateDecision({ clientIp, hasGate, bucket }));
+        const day = new Date().toISOString().slice(0, 10);
+        const memoKey = `${day}:${bucket}`;
+        // 进程内先挡一层：同一桶当日已触发过的请求不再重复访问 Redis。
+        // 新建实例或过期后最多再写一次，Redis 侧的 SET NX 仍然保证跨实例只记一条。
+        if (!recentShadowSeen.has(memoKey)) {
+          if (recentShadowSeen.size > 5000) recentShadowSeen.clear();
+          recentShadowSeen.add(memoKey);
+          const hasGate = verifyGateValue(readCookie(req, SCRAPE_GATE_COOKIE));
+          // 影子观测：不等 Redis，日志在响应之后跑，失败也不影响响应
+          waitUntil(logShadowGateDecision({ clientIp, hasGate, bucket }));
+        }
       }
     }
   } catch {
@@ -190,3 +187,5 @@ export async function GET(req: Request) {
     NextResponse.json({ difficulty: POW_DIFFICULTY })
   );
 }
+
+const recentShadowSeen = new Set<string>();

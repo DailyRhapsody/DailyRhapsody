@@ -1,6 +1,6 @@
 # 门闸影子观测（gate-policy）
 
-门闸的 PoW 难度目前固定为 `POW_DIFFICULTY = 4`（`lib/scrape-gate.ts`）。本目录只做一件事：在**完全不改变门闸行为**的前提下，记录「如果引入按网段桶区分的难度，候选规则会推荐什么」，给后续是否启用自适应难度提供数据。
+门闸的 PoW 难度目前固定为 `POW_DIFFICULTY = 4`（`lib/scrape-gate.ts`）。本目录只做一件事：在不改变门闸响应（难度恒为 4、状态码与错误体不变）的前提下，记录「如果引入按网段桶区分的难度，候选规则会推荐什么」，给后续是否启用自适应难度提供数据。
 
 ## 为什么现在不做自适应
 
@@ -15,20 +15,20 @@
 
 | 值 | 行为 |
 |---|---|
-| `shadow`（默认；未设置、未知值、`adaptive` 也走这里） | `GET /api/gate/issue` 始终返回 4；携带有效 `dr_seed` 的请求在响应之后用 `waitUntil` 写一条影子记录（同 UTC 日同桶只记一次），失败静默。 |
-| `off` | 不调用限流与影子日志，只返回 4。 |
+| `shadow`（默认；未设置、未知值、`adaptive` 也走这里） | `GET /api/gate/issue` 始终返回 `{difficulty: 4}`，不限流。携带有效 `dr_seed` 的请求在响应之后用 `waitUntil` 写一条影子记录（同 UTC 日同桶只记一次），失败静默。 |
+| `off` | 不运行观测层，只返回 4。 |
 
-`GET` 另加一道宽松的每 IP 限流（`gate:issue:get`，60 次/分钟，不记违规），避免未鉴权 GET 被刷时放大 Redis 命令量。
+影子链路不阻塞响应，也不改变状态码。残余成本：每个有效 seed 首次出现的桶在每个实例生命周期内会触发一次 `SET NX`（跨实例共一次），随后由 Redis 去重；进程内 Set 上限 5000 条，超过后清空重来，去重精度由 Redis 侧兜底。
 
 ## 记录内容与键
 
 - `dr:gatepolicy:shadow:<YYYY-MM-DD>`：hash，字段是 HMAC 后的网段桶（与 `dr_seed` 绑定同一算法，IPv4 `/24`、IPv6 `/48`，不含明文 IP），值是 `{v, rec, reason, f:{hasGate, violations}, ts}`，TTL 14 天。
-- `dr:gatepolicy:seen:<YYYY-MM-DD>:<bucket>`：当日去重标记（`SET NX`，TTL 24 小时）。
+- `dr:gatepolicy:seen:<YYYY-MM-DD>:<bucket>`：当日去重标记（`SET NX`，TTL 24 小时）；后续写入失败时会删除该标记以便重试。
 - 候选规则：有效 `dr_gate` → 4；10 分钟窗口内 `dr:viol:<ip>` ≥2 → 5（`violations` 按单 IP 读取，作用范围是所在网段桶）；其余 → 4。
 
 ## 查看
 
-管理员接口 `GET /api/admin/gate-policy?date=YYYY-MM-DD`（默认今天 UTC）返回 `{date, buckets, recommendedHigher, recommendedBaseline, reasons, violationsPositive}`。接口沿用后台的 `rejectCrossSiteWrite` 校验，用 curl 调时需带 `-H "Origin: https://www.tengjun.org"` 并携带管理员会话。
+管理员接口 `GET /api/admin/gate-policy?date=YYYY-MM-DD`（默认今天 UTC）返回 `{date, buckets, recommendedHigher, recommendedBaseline, reasons, violationsPositive}`；`date` 格式不合法时返回 400。接口沿用后台的 `rejectCrossSiteWrite` 校验，用 curl 调时需带 `-H "Origin: https://www.tengjun.org"` 并携带管理员会话。
 
 ## 回滚
 

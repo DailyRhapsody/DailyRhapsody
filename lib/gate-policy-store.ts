@@ -96,9 +96,20 @@ export async function logShadowGateDecision(args: {
       ts: Date.now(),
     };
     const key = `${SHADOW_PREFIX}${day}`;
-    const added = await redis.hset(key, { [args.bucket]: JSON.stringify(record) });
+    let added: number;
+    try {
+      added = await redis.hset(key, { [args.bucket]: JSON.stringify(record) });
+    } catch (err) {
+      // 回滚当日去重标记，否则该桶这一天的样本会因为一次读写失败永久丢失
+      try { await redis.del(seenKey); } catch { /* ignore */ }
+      throw err;
+    }
     if (added === 1) {
-      await redis.expire(key, SHADOW_TTL_S);
+      try {
+        await redis.expire(key, SHADOW_TTL_S);
+      } catch {
+        // 保留一个无 TTL 的 hash 比丢数据好；下一次新桶写入时会再次尝试设置 TTL
+      }
     }
   } catch {
     /* 影子日志失败不影响门闸 */

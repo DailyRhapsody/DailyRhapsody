@@ -5,9 +5,9 @@ import { test } from 'node:test';
 
 /**
  * /api/gate/issue 路由层的影子观测接入（仅离线）：
- *  - GET 永远返回基线 4，不改任何行为；
+ *  - GET 永远返回基线 4（不限流、状态码不变）；
  *  - shadow 模式只在携带有效 dr_seed 时触发一次后台日志（waitUntil，不等待）；
- *  - off 模式不调用限流与日志；策略层抛错仍返回 200 + 4；
+ *  - off 模式不触发日志；策略层抛错仍返回 200 + 4；
  *  - POST 协议完全保持原样（基线 4 校验）。
  */
 
@@ -81,11 +81,6 @@ test('门闸兑换接口：GET 影子观测的触发条件、限流与回落，P
   assert.equal(shadowCalls[0].hasGate, false);
   assert.equal(typeof shadowCalls[0].bucket, 'string');
   assert.equal(shadowCalls[0].bucket.length, 16);
-  assert.equal(guardCalls.length, 1);
-  assert.equal(guardCalls[0].scope, 'gate:issue:get');
-  assert.equal(guardCalls[0].checkSecFetch, false);
-  assert.equal(guardCalls[0].checkOrigin, false);
-  assert.equal(guardCalls[0].recordRateLimitViolation, false);
   // waitUntil 是滞后记录：此刻 pending 已被登记，而响应已返回
   assert.equal(pending.length, 1);
   await Promise.all(pending.splice(0));
@@ -104,18 +99,8 @@ test('门闸兑换接口：GET 影子观测的触发条件、限流与回落，P
   shadowCalls.length = 0;
   res = await route.GET(new Request('http://localhost/api/gate/issue', { headers: { cookie: `dr_seed=${seed}` } }));
   assert.deepEqual(await res.json(), { difficulty: 4 });
-  assert.equal(guardCalls.length, 0);
   assert.equal(shadowCalls.length, 0);
   assert.equal(pending.length, 0);
-
-  // —— GET：限流命中 → 直接返回限流响应 ——
-  mode = 'shadow';
-  guardResult = new Response(JSON.stringify({ error: 'too many' }), { status: 429 });
-  shadowCalls.length = 0;
-  res = await route.GET(new Request('http://localhost/api/gate/issue', { headers: { cookie: `dr_seed=${seed}` } }));
-  assert.equal(res.status, 429);
-  assert.equal(shadowCalls.length, 0);
-  guardResult = null;
 
   // —— GET：策略层抛错 → 吞掉，仍返回 200 + 4 ——
   modeThrows = true;

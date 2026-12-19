@@ -19,7 +19,18 @@ export async function GET(req: Request) {
 
   const url = new URL(req.url);
   const dateParam = url.searchParams.get("date");
-  const date = dateParam && DAY_RE.test(dateParam) ? dateParam : shadowDayKey();
+  let date = shadowDayKey();
+  if (dateParam) {
+    const parsed = new Date(`${dateParam}T00:00:00Z`);
+    const valid =
+      DAY_RE.test(dateParam) &&
+      !Number.isNaN(parsed.getTime()) &&
+      parsed.toISOString().slice(0, 10) === dateParam;
+    if (!valid) {
+      return NextResponse.json({ error: "date 格式应为 YYYY-MM-DD" }, { status: 400 });
+    }
+    date = dateParam;
+  }
   const summary = await summarizeShadowDay(date);
   if (!summary) {
     return NextResponse.json({ error: "门闸策略存储不可用" }, { status: 503 });

@@ -618,7 +618,7 @@ Notion 托管的图片与视频地址约一小时过期，缓存里只存站内�
 
 管理员会话用 HMAC 签名，校验签名与过期时间，不只看载荷。后台写接口另做同源校验，避免跨站提交。
 
-门闸影子观测（`lib/gate-policy.ts`、`lib/gate-policy-store.ts`，说明见 `docs/gate-policy.md`）：`GATE_POLICY_MODE=shadow`（默认）时 `GET /api/gate/issue` 仍固定返回难度 4，只对携带有效 `dr_seed` 的请求在响应后用 `waitUntil` 记一条「候选规则会推荐什么」的影子记录（同桶每日去重，失败静默）；`off` 时完全不运行。难度 5 的自适应实现在独立包 `adaptive-pow-gate` 中，本仓库未启用，客户端求解上限（500,000 次哈希）也说明难度 5 目前不可用。
+门闸影子观测（`lib/gate-policy.ts`、`lib/gate-policy-store.ts`，说明见 `docs/gate-policy.md`）：`GATE_POLICY_MODE=shadow`（默认）时 `GET /api/gate/issue` 仍固定返回难度 4，不新增阻塞式存储调用，也不限流；只对携带有效 `dr_seed` 的请求在响应后用 `waitUntil` 记一条「候选规则会推荐什么」的影子记录（同桶每日去重，失败静默；后续写入失败会回滚去重标记）；`off` 时完全不运行。管理员可通过 `GET /api/admin/gate-policy?date=YYYY-MM-DD` 查看某天汇总。难度 5 的自适应实现在独立包 `adaptive-pow-gate` 中，本仓库未启用，客户端求解上限（500,000 次哈希）也说明难度 5 目前不可用。
 
 ### 4.6 智能层
 
