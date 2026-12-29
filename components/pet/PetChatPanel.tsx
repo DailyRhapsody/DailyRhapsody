@@ -247,15 +247,18 @@ export function PetChatPanel({
 
   return (
     <>
-      {/* 整个右侧一块磨砂：左边贴着正文列，上、下、右直接到窗口边，没有边框与圆角。
-          边界靠彩色光晕从边上往里晕开交代（仿 Siri），不画线。
+      {/* 整个右侧一块磨砂：左边贴着正文列，右边贴窗口边，没有边框与圆角。
+          上下各向外出血延伸 60vh（不用 inset-y-0）：Safari 顶部下拉刷新 / 橡皮筋负向 overscroll 时，
+          WebKit 会给带 backdrop-filter + overflow:hidden 的 fixed 层额外叠加一次负滚动偏移，
+          inset-y-0 会在头图半腰切出一条黑色水平断层；上下对称出血后既保持旋转流光圆心在视口正中，
+          又保证任意幅度上下拖动都铺满到底、不断头。
           底色与模糊一起渐入（Chrome 里元素透明度小于 1 时 backdrop-filter 不生效，不能用淡入）。
           纯装饰、不挡点击，z 低于对话与右下角宠物 */}
       {gutter && (
         <div
           aria-hidden="true"
-          style={{ left: gutter.railLeft }}
-          className="pointer-events-none fixed inset-y-0 right-0 z-[99]"
+          style={{ left: gutter.railLeft, top: "-60vh", bottom: "-60vh" }}
+          className="pointer-events-none fixed right-0 z-[99]"
         >
           <div className={`absolute inset-0 ${glassTransition} ${open ? PANEL_GLASS : ""}`} />
           <div className={`dr-pet-panel-glow ${fade}`}>
