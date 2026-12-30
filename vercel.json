@@ -1,6 +1,10 @@
 {
   "crons": [
     {
+      "path": "/api/powgate_report",
+      "schedule": "15 1 * * *"
+    },
+    {
       "path": "/api/cron/warm-cache",
       "schedule": "0 20 * * *"
     }

@@ -45,6 +45,8 @@ test('store：影子写入、每日每桶去重、汇总、off 不写、故障�
   t.after(() => { hooks.deregister(); for (const [k, v] of Object.entries(previous)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
 
   const kv = new Map();
+  const pending = [];
+  t.mock.module('@vercel/functions', { namedExports: {waitUntil: p => pending.push(p)} });
   const ttls = [];
   const calls = [];
   let failRedis = false;
@@ -66,6 +68,14 @@ test('store：影子写入、每日每桶去重、汇总、off 不写、故障�
       for (const [f, v] of Object.entries(obj)) { if (!cur.has(f)) added++; cur.set(f, v); }
       kv.set(k, cur);
       return added;
+    }
+    multi() {
+      return {
+        lpush(k, value) { calls.push(['lpush', k, value]); return this; },
+        ltrim(k, a, b) { calls.push(['ltrim', k, a, b]); return this; },
+        expire(k, s) { calls.push(['expire', k, s]); return this; },
+        async exec() { if (failRedis) await dead(); },
+      };
     }
     async hgetall(k) {
       if (failRedis) await dead();
@@ -121,17 +131,47 @@ test('store：影子写入、每日每桶去重、汇总、off 不写、故障�
   assert.deepEqual(sum.reasons, { violations: 1, gate: 1 });
   assert.equal(sum.violationsPositive, 2); // 两条记录都带同一 IP 的 violations=3 特征
 
+  // REST 客户端可能已解析 hash 中的 JSON，不能重复解析后静默漏计。
+  const hashRows = kv.get(hashKey);
+  hashRows.set('b1', JSON.parse(hashRows.get('b1')));
+  hashRows.set('broken', '{');
+  hashRows.set('unknown', {v: 1, rec: 4, reason: 'unknown'});
+  assert.equal((await store.summarizeShadowDay(day)).buckets, 2);
+  assert.equal((await store.summarizeShadowDay(day)).recommendedHigher, 1);
+  const req = new Request('https://example.org/blog?q=private', {headers: {'x-vercel-forwarded-for':'203.0.113.9'}});
+  const response = new Response('secret body');
+  const key = `dr:powgate:events:${day}`;
+  calls.length = 0;
+  assert.equal(store.observeGateResponse(req, 'list', response, {count: 12, bytes: 321}), response);
+  assert.equal(store.observeGateResponse(req, 'verify', response, {solveMs: 113.6}), response);
+  await Promise.all(pending.splice(0));
+  assert.deepEqual(calls[1], ['ltrim', key, 0, 1999]);
+  assert.deepEqual(calls[2], ['expire', key, 14*86400]);
+  const [one, two] = calls.filter(c => c[0] === 'lpush').map(c => JSON.parse(c[2]));
+  assert.equal(one.count, 12);
+  assert.equal(one.bytes, 321);
+  assert.equal(two.solveMs, 114);
+  assert.equal(one.status, 200);
+  assert.doesNotMatch(JSON.stringify(one), /203\.0|private|secret/);
+  assert.equal(await response.text(), 'secret body');
+  kv.set(`dr:powgate:report:${day}`, {day, mode:'shadow'});
+  assert.equal((await store.readPowgateReport(day)).day, day);
   // off 模式不写
   process.env.GATE_POLICY_MODE = 'off';
   assert.equal(store.getGatePolicyMode(), 'off');
   calls.length = 0;
   await store.logShadowGateDecision({ clientIp: '203.0.113.10', hasGate: false, bucket: 'b3' });
   assert.equal(calls.length, 0);
+  store.observeGateResponse(req, 'verify', response);
+  assert.equal(pending.length, 0);
   assert.equal(kv.get(hashKey).has('b3'), false);
   process.env.GATE_POLICY_MODE = '';
 
   // 故障静默
   failRedis = true;
+  assert.equal(store.observeGateResponse(req, 'verify', response), response);
+  await Promise.all(pending.splice(0));
+  assert.equal(await store.readPowgateReport(day), null);
   assert.equal(await store.readViolationCount('203.0.113.9'), 0);
   await store.logShadowGateDecision({ clientIp: '203.0.113.9', hasGate: false, bucket: 'b9' });
   assert.equal(await store.summarizeShadowDay(day), null);

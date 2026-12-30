@@ -11,6 +11,9 @@
  */
 
 import { Redis } from "@upstash/redis";
+import { waitUntil } from "@vercel/functions";
+import { createHmac } from "node:crypto";
+import { getClientIpFromRequest } from "./client-ip";
 import {
   parseGatePolicyMode,
   recommendShadowDifficulty,
@@ -116,6 +119,51 @@ export async function logShadowGateDecision(args: {
   }
 }
 
+type EventKind = "challenge" | "verify" | "list" | "detail";
+
+/** 不读响应正文。按 UTC 日轮换来源代号，仅供当日事件关联，Agent 只接收汇总。 */
+export function observeGateResponse<T extends Response>(
+  req: Request,
+  kind: EventKind,
+  response: T,
+  fields: { count?: number; bytes?: number; solveMs?: unknown } = {},
+): T {
+  try {
+    if (!redis || getGatePolicyMode() === "off") return response;
+    const ts = Date.now();
+    const day = shadowDayKey(ts);
+    const ip = getClientIpFromRequest(req);
+    const secret = process.env.AUTH_SECRET;
+    const source = secret && ip && ip !== "unknown"
+      ? createHmac("sha256", secret).update(`powgate-event:${day}:${ip}`).digest("hex").slice(0, 24)
+      : undefined;
+    const ms = fields.solveMs;
+    const solveMs = kind === "verify" && typeof ms === "number" && ms >= 0 && ms <= 300000
+      ? Math.round(ms) : undefined;
+    const count = response.ok && (kind === "list" || kind === "detail") ? fields.count : undefined;
+    const bytes = count !== undefined ? fields.bytes : undefined;
+    const event = JSON.stringify({ ts, source, kind, status: response.status, count, bytes, solveMs });
+    const key = `dr:powgate:events:${day}`;
+    const pending = redis.multi().lpush(key, event).ltrim(key, 0, 1999).expire(key, SHADOW_TTL_S).exec();
+    waitUntil(pending.catch(() => undefined));
+  } catch {
+    // 观测服务不可用时保持原响应，不能影响签发、拒绝或阅读。
+  }
+  return response;
+}
+
+/** 仅供管理员接口读取；校验路径不读取或应用提案。 */
+export async function readPowgateReport(date: string): Promise<unknown> {
+  if (!redis) return null;
+  try {
+    const raw = await redis.get(`dr:powgate:report:${date}`);
+    const report = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return report?.day === date && report?.mode === "shadow" ? report : null;
+  } catch {
+    return null;
+  }
+}
+
 export type ShadowSummary = {
   date: string;
   buckets: number;
@@ -129,11 +177,11 @@ export type ShadowSummary = {
 export async function summarizeShadowDay(date: string): Promise<ShadowSummary | null> {
   if (!redis) return null;
   try {
-    const raw = await redis.hgetall<Record<string, string>>(`${SHADOW_PREFIX}${date}`);
+    const raw = await redis.hgetall<Record<string, string | ShadowRecord>>(`${SHADOW_PREFIX}${date}`);
     const entries = Object.values(raw ?? {});
     const summary: ShadowSummary = {
       date,
-      buckets: entries.length,
+      buckets: 0,
       recommendedHigher: 0,
       recommendedBaseline: 0,
       reasons: {},
@@ -141,7 +189,9 @@ export async function summarizeShadowDay(date: string): Promise<ShadowSummary | 
     };
     for (const value of entries) {
       try {
-        const rec = JSON.parse(value) as ShadowRecord;
+        const rec = typeof value === "string" ? JSON.parse(value) as ShadowRecord : value;
+        if (rec?.v !== 1 || ![4, 5].includes(rec.rec) || !["baseline", "violations", "gate"].includes(rec.reason)) continue;
+        summary.buckets += 1;
         if (rec.rec > 4) summary.recommendedHigher += 1;
         else summary.recommendedBaseline += 1;
         const reason = String(rec.reason ?? "unknown");

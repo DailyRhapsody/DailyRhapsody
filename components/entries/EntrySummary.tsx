@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { entrySummaryProseClass, renderMarkdown } from "@/lib/markdown";
 import { renderMermaidIn } from "@/lib/mermaid-render";
 import { MAX_SUMMARY_LINES } from "./utils";
@@ -13,16 +13,42 @@ function subscribeColorScheme(onChange: () => void) {
   return () => mql.removeEventListener("change", onChange);
 }
 
-export function EntrySummary({ text }: { text: string }) {
-  const [expanded, setExpanded] = useState(false);
+export function EntrySummary({ text, hasMoreBody, readBody }: {
+  text: string;
+  hasMoreBody?: boolean;
+  readBody: () => Promise<string>;
+}) {
+  const [body, setBody] = useState<string | null>(null);
+  const [status, setStatus] = useState<"idle" | "loading" | "error">("idle");
+  const expanded = body !== null;
+  const expand = useCallback(async () => {
+    if (!hasMoreBody) {
+      setBody(text);
+      return;
+    }
+    setStatus("loading");
+    try {
+      setBody(await readBody());
+      setStatus("idle");
+    } catch {
+      setStatus("error");
+    }
+  }, [hasMoreBody, readBody, text]);
   const needsExpand = text.split(/\n/).length > MAX_SUMMARY_LINES || text.length > 280;
-  const rendered = useMemo(() => renderMarkdown(text), [text]);
+  const rendered = useMemo(() => renderMarkdown(body ?? text), [body, text]);
   const contentRef = useRef<HTMLDivElement>(null);
   const outerRef = useRef<HTMLDivElement>(null);
   /** 正文里有图片时，按文字长度算出的 needsExpand 可能为 false，
    *  但图片已经占满折叠高度；直接量 DOM 是否溢出，避免长图文章没有「展开」。 */
   const [overflowing, setOverflowing] = useState(false);
-  const canExpand = needsExpand || overflowing || expanded;
+  const canExpand = hasMoreBody || needsExpand || overflowing || expanded;
+  useLayoutEffect(() => {
+    const article = outerRef.current?.closest("article");
+    if (!article || !canExpand) return;
+    const open = () => void expand();
+    article.addEventListener("dr-expand-entry", open);
+    return () => article.removeEventListener("dr-expand-entry", open);
+  }, [canExpand, expand]);
   const dark = useSyncExternalStore(
     subscribeColorScheme,
     () => window.matchMedia(DARK_QUERY).matches,
@@ -85,10 +111,12 @@ export function EntrySummary({ text }: { text: string }) {
       {canExpand && (
         <button
           type="button"
-          onClick={() => setExpanded((e) => !e)}
+          disabled={status === "loading"}
+          aria-expanded={expanded}
+          onClick={() => expanded ? setBody(null) : void expand()}
           className="mt-1 text-[0.75rem] text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300"
         >
-          {expanded ? "收起" : "展开"}
+          {expanded ? "收起" : status === "loading" ? "加载中…" : status === "error" ? "加载失败，重试" : "展开"}
         </button>
       )}
     </div>

@@ -7,6 +7,8 @@ export type Diary = {
   /** Notion 的 Name 属性（数据库标题） */
   name?: string;
   summary: string;
+  /** 访客列表仅下发了正文开头，展开和分享时再读详情。 */
+  hasMoreBody?: boolean;
   location?: string;
   tags?: string[];
   images?: string[];

@@ -12,7 +12,7 @@ import {
   verifyGateValue,
   verifySeedValue,
 } from "@/lib/scrape-gate";
-import { getGatePolicyMode, logShadowGateDecision } from "@/lib/gate-policy-store";
+import { getGatePolicyMode, logShadowGateDecision, observeGateResponse } from "@/lib/gate-policy-store";
 import {
   checkOriginOrReferer,
   guardApiRequest,
@@ -51,6 +51,12 @@ function readCookie(req: Request, name: string): string | undefined {
  * 多次失败由速率限制 + honeypot 计入 IP 黑名单。
  */
 export async function POST(req: Request) {
+  const metrics: { solveMs?: unknown } = {};
+  const response = await issue(req, metrics);
+  return observeGateResponse(req, "verify", response, metrics);
+}
+
+async function issue(req: Request, metrics: { solveMs?: unknown }) {
   const blocked = await guardApiRequest(req, {
     scope: "gate:issue",
     limit: 12,
@@ -106,7 +112,10 @@ export async function POST(req: Request) {
   // 解析 PoW
   let body: { counter?: unknown };
   try {
-    body = (await req.json()) as { counter?: unknown };
+    const parsed = await req.json();
+    if (!parsed || typeof parsed !== "object") throw new Error("Invalid JSON");
+    body = parsed;
+    metrics.solveMs = parsed.solveMs;
   } catch {
     return withAntiScrapeHeaders(
       NextResponse.json({ error: "Invalid JSON" }, { status: 400 })
@@ -161,11 +170,18 @@ export async function POST(req: Request) {
  * 异步写一条候选推荐记录（同桶每日去重），任何失败都不影响响应；`off` 时完全不运行。
  */
 export async function GET(req: Request) {
+  const response = withAntiScrapeHeaders(NextResponse.json({ difficulty: POW_DIFFICULTY }));
   try {
     if (getGatePolicyMode() !== "off") {
       const clientIp = getClientIpFromRequest(req);
       const seed = verifySeedValue(readCookie(req, SCRAPE_SEED_COOKIE), clientIp);
       if (seed) {
+        // 同一实例中重复读取同一份挑战只记一次，不保存原始 nonce 到 Redis。
+        if (!recentChallenges.has(seed.nonce)) {
+          if (recentChallenges.size >= 5000) recentChallenges.clear();
+          recentChallenges.add(seed.nonce);
+          observeGateResponse(req, "challenge", response);
+        }
         const bucket = gateBucketForIp(clientIp);
         const day = new Date().toISOString().slice(0, 10);
         const memoKey = `${day}:${bucket}`;
@@ -183,9 +199,8 @@ export async function GET(req: Request) {
   } catch {
     // 观测层任何异常都吞掉，仍然返回基线难度
   }
-  return withAntiScrapeHeaders(
-    NextResponse.json({ difficulty: POW_DIFFICULTY })
-  );
+  return response;
 }
 
+const recentChallenges = new Set<string>();
 const recentShadowSeen = new Set<string>();
