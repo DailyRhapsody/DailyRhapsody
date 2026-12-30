@@ -1,0 +1,1 @@
+powgate @ https://github.com/DailyRhapsody/PowgateAgent/archive/8333db0e3bbd67a3ade041feb9bf52ab1d1740c7.zip#subdirectory=python

@@ -142,6 +142,7 @@ export function useEntries(selectedTag: string | null): UseEntriesState {
       const params = new URLSearchParams({
         limit: String(PAGE_SIZE),
         offset: String(offset),
+        body: "preview",
       });
       if (tag) params.set("tag", tag);
       if (!append) params.set("outline", "1");
@@ -274,6 +275,8 @@ export function useEntries(selectedTag: string | null): UseEntriesState {
       // 不用原生 smooth scrollIntoView：首屏翻转动画（rotateX）期间按变形后的几何
       // 算落点，会停在半路或根本不滚；scrollToEntry 逐帧跟随目标实时位置并在结束后校正
       hashScrollStopRef.current?.();
+      // 只展开明确分享的锚点；普通翻页、时间轴定位不请求详情。
+      el.dispatchEvent(new Event("dr-expand-entry"));
       const landing = { anchor, tag: selectedTag };
       hashLandedRef.current = landing;
       hashScrollStopRef.current = scrollToEntry(el, (completed) => {

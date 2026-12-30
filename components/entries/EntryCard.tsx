@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { createPortal } from "react-dom";
 import Image from "next/image";
 import Link from "next/link";
+import { createDiaryReader } from "@/lib/diary-reader";
 import { formatDate12h } from "@/lib/format";
 import { createShareCardElement } from "@/lib/share-card";
 import { useCommentCount } from "@/hooks/useCommentCounts";
@@ -140,11 +141,7 @@ export function EntryCard({
   /** 系统分享用的图片文件；预览与下载用 data URL（微信等内置浏览器长按保存取不到 blob: 地址） */
   const shareBlobRef = useRef<Blob | null>(null);
   const menuRootRef = useRef<HTMLDivElement | null>(null);
-  /** 分享卡按原文顺序保留正文图片；长文只取节选，避免导出图过高被压糊。 */
-  const shareBlocks = useMemo(
-    () => trimShareBlocks(splitShareBlocks(item.summary)),
-    [item.summary]
-  );
+  const readBody = useMemo(() => createDiaryReader(item), [item]);
   /** 顶部首图只认 Notion 的 Image 字段；正文图片不抽出来。 */
   const images = useMemo(
     () => [...new Set(item.images ?? [])].filter((src) => !brokenSrcs.has(src)),
@@ -267,7 +264,10 @@ export function EntryCard({
 
   async function openShareImageModal() {
     if (typeof window === "undefined") return;
-    const shareUrl = `${window.location.origin}/blog/${item.id}`;
+    // 本地快照数字 id 没有独立文章页，沿用列表锚点。
+    const shareUrl = /^\d+$/.test(item.id)
+      ? `${window.location.origin}/blog#entry-${item.id}`
+      : `${window.location.origin}/blog/${item.id}`;
     shareUrlRef.current = shareUrl;
     const gen = ++shareGenRef.current;
     setMenuOpen(false);
@@ -282,24 +282,26 @@ export function EntryCard({
     host.style.cssText =
       "position:fixed;left:-9999px;top:0;overflow:visible;opacity:1;pointer-events:none;z-index:-1";
 
-    const card = createShareCardElement({
-      summary: item.summary,
-      blocks: shareBlocks,
-      date: item.date,
-      publishedAt: item.publishedAt,
-      entryId: item.id,
-      authorName,
-      tags: item.tags,
-    });
-    host.appendChild(card);
-    document.body.appendChild(host);
-
     let timer: ReturnType<typeof setTimeout> | undefined;
     // 整条流程（加载截图库、截图、编码）都算在超时里，任何一步挂住都会落到「生成超时」
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error("share-timeout")), SHARE_TIMEOUT_MS);
     });
     try {
+      const summary = await Promise.race([readBody(), timeout]);
+      if (gen !== shareGenRef.current) return;
+      // 按完整原文截取分享节选，不能拿列表预览生成分享图。
+      const card = createShareCardElement({
+        summary,
+        blocks: trimShareBlocks(splitShareBlocks(summary)),
+        date: item.date,
+        publishedAt: item.publishedAt,
+        entryId: item.id,
+        authorName,
+        tags: item.tags,
+      });
+      host.appendChild(card);
+      document.body.appendChild(host);
       await Promise.race([waitForShareImages(card), timeout]);
       const { default: html2canvas } = await Promise.race([import("html2canvas"), timeout]);
       if (gen !== shareGenRef.current) return;
@@ -499,7 +501,9 @@ export function EntryCard({
             })}
           </div>
         )}
-        {item.summary.trim() !== "" && <EntrySummary text={item.summary} />}
+        {(item.hasMoreBody || item.summary.trim() !== "") && (
+          <EntrySummary text={item.summary} hasMoreBody={item.hasMoreBody} readBody={readBody} />
+        )}
         <div className="flex items-center justify-between gap-2">
           {(item.tags ?? []).length > 0 ? (
             <div className="min-w-0 flex flex-wrap gap-1">

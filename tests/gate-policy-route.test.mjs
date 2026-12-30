@@ -11,6 +11,31 @@ import { test } from 'node:test';
  *  - POST 协议完全保持原样（基线 4 校验）。
  */
 
+test('管理员才可读取已完成的前日 PowgateAgent 报告', async t => {
+  const hooks = registerHooks({ resolve(s, c, n) {
+    if (s === 'next/server') return n('next/server.js', c);
+    if (s.startsWith('@/')) return n(new URL(`../${s.slice(2)}.ts`, import.meta.url).href, c);
+    return n(s, c);
+  }});
+  t.after(() => hooks.deregister());
+  let admin = false;
+  let reads = 0;
+  t.mock.module(new URL('../lib/auth.ts', import.meta.url).href, {namedExports:{isAdmin: async () => admin}});
+  t.mock.module(new URL('../lib/same-origin.ts', import.meta.url).href, {namedExports:{rejectCrossSiteWrite: () => null}});
+  t.mock.module(new URL('../lib/gate-policy-store.ts', import.meta.url).href, {namedExports: {
+    shadowDayKey: () => '2026-12-03', summarizeShadowDay: async date => ({date, buckets: 11}),
+    readPowgateReport: async day => {reads++; return {day, mode:'shadow'};},
+  }});
+  const {GET} = await import('../app/api/admin/gate-policy/route.ts');
+  const req = new Request('https://example.org/api/admin/gate-policy?date=2026-12-02');
+  assert.equal((await GET(req)).status, 401);
+  assert.equal(reads, 0);
+  admin = true;
+  const result = await GET(req);
+  assert.match(result.headers.get('Cache-Control'), /no-store/);
+  assert.deepEqual(await result.json(), {date:'2026-12-02', buckets:11, powgate:{day:'2026-12-02',mode:'shadow'}});
+});
+
 function solveCounter(nonce, difficulty) {
   const prefix = '0'.repeat(difficulty);
   for (let i = 0; i < 5_000_000; i++) {
@@ -40,6 +65,7 @@ test('门闸兑换接口：GET 影子观测的触发条件、限流与回落，P
   let modeThrows = false;
   let guardResult = null;
   const shadowCalls = [];
+  const events = [];
   const guardCalls = [];
   const pending = [];
 
@@ -62,6 +88,10 @@ test('门闸兑换接口：GET 影子观测的触发条件、限流与回落，P
     namedExports: {
       getGatePolicyMode: () => { if (modeThrows) throw new Error('policy down'); return mode; },
       logShadowGateDecision: async args => { shadowCalls.push(args); },
+      observeGateResponse: (_req, kind, response, info) => {
+        events.push([kind, response.status, info?.solveMs]);
+        return response;
+      },
     },
   });
 
@@ -122,7 +152,7 @@ test('门闸兑换接口：GET 影子观测的触发条件、限流与回落，P
         origin: 'http://localhost',
         cookie: `dr_seed=${seed}`,
       },
-      body: JSON.stringify({ counter }),
+      body: JSON.stringify({ counter, solveMs: 187 }),
     });
 
   res = await route.POST(post('0'));
@@ -133,4 +163,8 @@ test('门闸兑换接口：GET 影子观测的触发条件、限流与回落，P
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { ok: true });
   assert.ok(res.cookies.get('dr_gate')?.value, '应签发 dr_gate');
+  assert.deepEqual(events, [['challenge', 200, undefined], ['verify', 400, 187], ['verify', 200, 187]]);
+  guardResult = new Response('busy', {status: 429});
+  assert.equal((await route.POST(post('wrong'))).status, 429);
+  assert.deepEqual(events.at(-1), ['verify', 429, undefined]);
 });

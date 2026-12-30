@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { observeGateResponse } from "@/lib/gate-policy-store";
 import { isAdmin } from "@/lib/auth";
 import { buildEntryOutline } from "@/lib/entry-outline";
 import type { EntryOutlineItem } from "@/components/entries/types";
@@ -15,6 +16,18 @@ export const maxDuration = 300;
 
 const DEFAULT_PAGE_SIZE = 30;
 const MAX_PAGE_SIZE = 30;
+const PREVIEW_LENGTH = 480;
+
+// 只在输出分页时裁剪，搜索、时间轴字数和详情都要保留原文，不能改写共享缓存。
+function readerPreview(item: Diary, legacy: boolean): Diary & { hasMoreBody?: true } {
+  if (item.summary.length <= PREVIEW_LENGTH) return item;
+  // 旧页面展开和分享只读 summary；链接放在正文前，避免被未闭合的代码块吞掉。
+  const prefix = legacy && /^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(item.id)
+    ? `[节选 · 阅读全文](/blog/${item.id})\n\n`
+    : "";
+  const summary = prefix + item.summary.slice(0, PREVIEW_LENGTH - prefix.length).replace(/[\uD800-\uDBFF]$/, "");
+  return { ...item, summary, hasMoreBody: true };
+}
 
 function getTagCounts(diaries: Diary[]): { name: string; value: number }[] {
   const count = new Map<string, number>();
@@ -29,6 +42,22 @@ function getTagCounts(diaries: Diary[]): { name: string; value: number }[] {
 }
 
 export async function GET(req: Request) {
+  const metrics: ListMetrics = {};
+  const response = await readList(req, metrics);
+  return metrics.admin ? response : observeGateResponse(req, "list", response, metrics);
+}
+
+type ListMetrics = { count?: number; bytes?: number; admin?: boolean };
+
+// 列表只序列化一次；字节数指压缩前的 JSON，不是网络流量。
+function listResponse(body: { items: Diary[] }, metrics: ListMetrics) {
+  const json = JSON.stringify(body);
+  metrics.count = body.items.length;
+  metrics.bytes = Buffer.byteLength(json);
+  return withAntiScrapeHeaders(new NextResponse(json, { headers: { "Content-Type": "application/json" } }));
+}
+
+async function readList(req: Request, metrics: ListMetrics) {
   const blocked = await guardApiRequest(req, {
     scope: "diaries:list",
     limit: 60,
@@ -48,6 +77,7 @@ export async function GET(req: Request) {
 
   const { searchParams } = new URL(req.url);
   const limitParam = searchParams.get("limit");
+  const legacy = searchParams.get("body") !== "preview";
 
   let diaries: Diary[];
   try {
@@ -62,6 +92,7 @@ export async function GET(req: Request) {
     );
   }
   const admin = await isAdmin();
+  metrics.admin = admin;
   const visible = visibleDiariesFor(diaries, admin);
   /** 日历热力图与「本月 N 篇更新」共用的按篇计数：同一天多篇不再被去重折叠。 */
   const postCounts = countPostsByDate(visible);
@@ -69,7 +100,7 @@ export async function GET(req: Request) {
   if (limitParam == null || limitParam === "") {
     if (!admin) {
       const limit = DEFAULT_PAGE_SIZE;
-      const items = visible.slice(0, limit);
+      const items = visible.slice(0, limit).map(item => readerPreview(item, legacy));
       const body = {
         items,
         total: visible.length,
@@ -79,7 +110,7 @@ export async function GET(req: Request) {
         dates: Object.keys(postCounts),
         dateCounts: postCounts,
       };
-      return withAntiScrapeHeaders(NextResponse.json(body));
+      return listResponse(body, metrics);
     }
     return withAntiScrapeHeaders(NextResponse.json(visible));
   }
@@ -104,7 +135,8 @@ export async function GET(req: Request) {
     });
   }
   const total = filtered.length;
-  const items = filtered.slice(offset, offset + limit);
+  const page = filtered.slice(offset, offset + limit);
+  const items = admin ? page : page.map(item => readerPreview(item, legacy));
 
   const hasMore = offset + items.length < total;
 
@@ -126,5 +158,5 @@ export async function GET(req: Request) {
     if (searchParams.get("outline") === "1") body.outline = buildEntryOutline(filtered);
   }
 
-  return withAntiScrapeHeaders(NextResponse.json(body));
+  return listResponse(body, metrics);
 }

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { isAdmin } from "@/lib/auth";
 import { rejectCrossSiteWrite } from "@/lib/same-origin";
-import { shadowDayKey, summarizeShadowDay } from "@/lib/gate-policy-store";
+import { readPowgateReport, shadowDayKey, summarizeShadowDay } from "@/lib/gate-policy-store";
 
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -31,11 +31,11 @@ export async function GET(req: Request) {
     }
     date = dateParam;
   }
-  const summary = await summarizeShadowDay(date);
+  const [summary, powgate] = await Promise.all([summarizeShadowDay(date), readPowgateReport(date)]);
   if (!summary) {
     return NextResponse.json({ error: "门闸策略存储不可用" }, { status: 503 });
   }
-  return NextResponse.json(summary, {
+  return NextResponse.json({ ...summary, powgate }, {
     headers: { "Cache-Control": "private, no-store, max-age=0" },
   });
 }

@@ -33,6 +33,9 @@ test("offline integration of the real Notion diary exports", { timeout: 5000 }, 
   const hooks = registerHooks({
     resolve(specifier, context, next) {
       if (specifier === "next/server") return next("next/server.js", context);
+      if (specifier.startsWith("./")) {
+        try { return next(specifier, context); } catch { return next(specifier + ".ts", context); }
+      }
       return next(specifier.startsWith("@/")
         ? new URL(`../${specifier.slice(2)}.ts`, import.meta.url).href : specifier, context);
     },
